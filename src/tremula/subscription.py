@@ -25,6 +25,9 @@ class Subscription:
         self._buf: deque[Any] = deque()
         self._closed = False
         self._lagged = False
+        # Of the client: whether the server is done with it, and how many are asking it to be.
+        self._ended = False
+        self._unsubscribing = 0
         self._cond = threading.Condition()
 
     @property

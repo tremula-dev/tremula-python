@@ -1,4 +1,4 @@
-"""What becomes of the connection if waiting or sending ends with an exception."""
+"""What becomes of a connection and its ids if waiting, sending or a subscription ends early."""
 
 from __future__ import annotations
 
@@ -35,8 +35,14 @@ class Peer:
         _, _, frame_id, size = parse_header(self._stream.read(HEADER_SIZE))
         return frame_id, cbor.decode(self._stream.read(size))
 
-    def send(self, frame_id: int, value: Any, kind: FrameType = FrameType.RESPONSE) -> None:
-        self.sock.sendall(Frame(kind, FrameFlags.NONE, frame_id, cbor.encode(value)).encode())
+    def send(
+        self,
+        frame_id: int,
+        value: Any,
+        kind: FrameType = FrameType.RESPONSE,
+        flags: FrameFlags = FrameFlags.NONE,
+    ) -> None:
+        self.sock.sendall(Frame(kind, flags, frame_id, cbor.encode(value)).encode())
 
 
 @pytest.fixture
@@ -135,6 +141,37 @@ def test_a_subscription_that_nobody_has_got_is_ended(
     assert other.result(5.0) == "right"
     _until(lambda: not client._subscriptions and not client._pending)
     assert not client.closed
+
+
+@pytest.mark.parametrize("end", [False, True])
+def test_the_id_of_a_lagging_subscription_is_free_once_unsubscribe_is_answered(
+    end: bool, pair: tuple[Client, Peer], pool: ThreadPoolExecutor
+) -> None:
+    client, peer = pair
+    watching = pool.submit(client._subscribe, Request("watch", "a"), buffer_size=1)
+    assert peer.receive()[0] == 1
+    peer.send(1, {})
+    sub = watching.result(5.0)
+    for _ in range(3):
+        peer.send(1, {"event": "change"}, FrameType.PUSH)
+    unsubscribe_id, request = peer.receive()
+    assert (request[0], request[2]) == ("unsubscribe", 1)
+    assert sub.lagged
+    if end:
+        # The server has ended it at the same time.
+        peer.send(1, {"event": "closed"}, FrameType.PUSH, FrameFlags.END_OF_STREAM)
+
+    for free in (False, True):
+        if free:
+            peer.send(unsubscribe_id, not end)
+            _until(lambda: not client._subscriptions)
+        client._next_id = 1
+        other = pool.submit(client.get, "b")
+        frame_id, request = peer.receive()
+        assert request == ["get", "b"]
+        assert (frame_id == 1) == free
+        peer.send(frame_id, "right")
+        assert other.result(5.0) == "right"
 
 
 LARGE = Request("set", "a", b"x" * 10_000_000)

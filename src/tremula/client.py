@@ -1756,13 +1756,31 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
         with self._state_lock:
             if self._subscriptions.get(sub.id) is not sub:
                 return False
+            sub._unsubscribing += 1
 
-        was_active = bool(self.call("unsubscribe", value=sub.id))
-        with self._state_lock:
-            if self._subscriptions.get(sub.id) is sub:
-                del self._subscriptions[sub.id]
+        # The id isn't free until this is answered. Otherwise, it could end another subscription.
+        try:
+            was_active = bool(self.call("unsubscribe", value=sub.id))
+        except Exception:
+            self._unsubscribe_answered(sub, ended=False)
+            raise
+        self._unsubscribe_answered(sub, ended=True)
         sub._close()
         return was_active
+
+    def _unsubscribe_answered(self, sub: Subscription, *, ended: bool) -> None:
+        with self._state_lock:
+            sub._unsubscribing -= 1
+            sub._ended = sub._ended or ended
+            self._forget_if_ended(sub)
+
+    def _forget_if_ended(self, sub: Subscription) -> None:
+        if (
+            sub._ended
+            and sub._unsubscribing == 0
+            and self._subscriptions.get(sub.id) is sub
+        ):
+            del self._subscriptions[sub.id]
 
     # --- Internal Connection Management ---
 
@@ -1918,10 +1936,10 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
     def _deliver_push(self, frame: Frame) -> None:
         is_end = bool(frame.flags & FrameFlags.END_OF_STREAM)
         with self._state_lock:
-            if is_end:
-                sub = self._subscriptions.pop(frame.id, None)
-            else:
-                sub = self._subscriptions.get(frame.id)
+            sub = self._subscriptions.get(frame.id)
+            if is_end and sub is not None:
+                sub._ended = True
+                self._forget_if_ended(sub)
         if sub is None:
             return
 
