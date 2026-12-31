@@ -1227,8 +1227,9 @@ class _OperationsMixin:
         """Attach a component to the objects at ``pattern``.
 
         This replaces the one with the same pattern and name. ``component`` and ``settings``
-        are hashes from ``plugin_put``. Without ``component``, everything that isn't given
-        stays as it is. With ``report``, it only counts what it would refuse.
+        are hashes from ``plugin_put``. Everything that isn't given stays as it is, also
+        with a new ``component``. An empty text for ``settings`` removes them. With
+        ``report``, it only counts what it would refuse.
 
         Returns once all nodes use it, which can take more than 30 seconds. If it validates
         changes, everything that is there already is checked first. If any of that is refused,
