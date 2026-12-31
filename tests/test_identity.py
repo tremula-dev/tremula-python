@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -14,9 +15,11 @@ import pytest
 from tremula import (
     WRITE_OPS,
     Client,
+    ClientError,
     ClusterClient,
     IdentifiedClient,
     IdentifiedClusterClient,
+    NotSentError,
     Request,
     cbor,
 )
@@ -31,8 +34,10 @@ class FakeServer:
 
     def __init__(self) -> None:
         self.seen: list[tuple[str, Any, Any, dict[str, Any], bool]] = []
-        # What to do with the next requests instead: "TRYAGAIN" or "hang up".
+        # What to do with the next requests instead: "TRYAGAIN", "hang up",
+        # "ignore", or "ok".
         self.failures: list[str] = []
+        self.connections = 0
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port: int = self._listener.getsockname()[1]
         self._sockets: list[socket.socket] = []
@@ -61,6 +66,7 @@ class FakeServer:
             except OSError:
                 return
             self._sockets.append(sock)
+            self.connections += 1
             threading.Thread(target=self._serve, args=(sock,), daemon=True).start()
 
     def _serve(self, sock: socket.socket) -> None:
@@ -79,9 +85,9 @@ class FakeServer:
                 if failure == "hang up":
                     sock.shutdown(socket.SHUT_RDWR)
                     return
-                if no_reply:
+                if no_reply or failure == "ignore":
                     continue
-                if failure is not None:
+                if failure == "TRYAGAIN":
                     error = {"code": failure, "message": "not now"}
                     self._reply(sock, FrameType.ERROR, frame_id, error)
                 else:
@@ -387,3 +393,111 @@ def test_only_what_is_given_is_sent(server: FakeServer, client: Client) -> None:
         ("call", "a.b.go", None, {}),
         ("call", "a.b.go", {"n": 1}, {"consistency": "eventual"}),
     ]
+
+
+BACK = Request("plugin.attach", opts={"pattern": "a.*", "name": "x", "former": True})
+WRITE = Request("set", "a", 1)
+
+
+def _ops(server: FakeServer) -> list[str]:
+    ops = [r[0] for r in server.seen]
+    server.seen.clear()
+    return ops
+
+
+@pytest.mark.parametrize("failure", ["TRYAGAIN", "hang up"])
+def test_a_roll_back_is_sent_only_once_if_it_may_have_been_carried_out(
+    failure: str, server: FakeServer, cluster: ClusterClient
+) -> None:
+    actions: list[Any] = [
+        lambda: cluster.plugin_roll_back("a.*", "x"),
+        lambda: cluster.with_identity("ann").plugin_roll_back("a.*", "x", force=True),
+        lambda: cluster.call("plugin.attach", opts=BACK.opts),
+        lambda: cluster.call_request(BACK),
+        lambda: cluster.pipeline([BACK]),
+    ]
+    for action in actions:
+        server.failures.append(failure)
+        with pytest.raises(ClientError if failure == "TRYAGAIN" else OSError):
+            action()
+        assert _ops(server) == ["plugin.attach"]
+    # Attaching one twice does no harm.
+    server.failures.append(failure)
+    cluster.plugin_attach("a.*", "x")
+    assert _ops(server) == ["plugin.attach"] * 2
+
+
+def test_a_roll_back_is_repeated_if_there_was_no_connection(
+    server: FakeServer, cluster: ClusterClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get = cluster._peers.get
+    for action in (lambda: cluster.call(BACK), lambda: cluster.pipeline([BACK, WRITE])):
+        attempts = 0
+
+        def refuse_once(node: Any) -> Client:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ConnectionRefusedError("refused")
+            return get(node)
+
+        monkeypatch.setattr(cluster._peers, "get", refuse_once)
+        action()
+        assert attempts > 1
+        assert _ops(server).count("plugin.attach") == 1
+
+
+@pytest.mark.parametrize("failure", ["TRYAGAIN", "hang up"])
+def test_each_request_of_a_pipeline_is_judged_by_its_own_error(
+    failure: str, server: FakeServer, cluster: ClusterClient
+) -> None:
+    # The roll back was answered, and the other one wasn't.
+    server.failures.extend(["ok", failure])
+    assert cluster.pipeline([BACK, WRITE]) == [{}, {}]
+    assert _ops(server) == ["plugin.attach", "set", "set"]
+
+    server.failures.append(failure)
+    with pytest.raises((ClientError, OSError)):
+        cluster.pipeline([BACK, WRITE])
+    assert _ops(server).count("plugin.attach") == 1
+
+    if failure == "hang up":
+        # Lost along with an earlier one: it may have been sent.
+        server.failures.append(failure)
+        with pytest.raises(OSError):
+            cluster.pipeline([WRITE, BACK])
+        assert _ops(server) == ["set"]
+
+
+def test_a_roll_back_is_repeated_if_an_earlier_portion_kept_it_from_being_sent(
+    server: FakeServer, cluster: ClusterClient
+) -> None:
+    server.failures.append("TRYAGAIN")
+    assert len(cluster.pipeline([Request("ping")] * 16_384 + [BACK])) == 16_385
+    assert _ops(server).count("plugin.attach") == 1
+
+
+def test_a_closed_cluster_client_does_not_connect_again(
+    server: FakeServer, cluster: ClusterClient
+) -> None:
+    actions: list[Any] = [
+        lambda: cluster.get("a"),
+        lambda: cluster.set("a", 1),
+        lambda: cluster.pipeline([WRITE]),
+    ]
+    server.failures.extend(["ignore"] * 3)
+    with ThreadPoolExecutor(3) as pool:
+        waiting = [pool.submit(action) for action in actions]
+        while len(server.seen) < 3:
+            time.sleep(0.005)
+        connections = server.connections
+        cluster.close()
+        for future in waiting:
+            assert isinstance(future.exception(timeout=5.0), OSError)
+    actions += [lambda: cluster.with_identity("ann").get("a"), cluster.refresh]
+    for action in actions:
+        with pytest.raises(NotSentError):
+            action()
+    time.sleep(0.05)
+    assert server.connections == connections
+    assert len(server.seen) == 3

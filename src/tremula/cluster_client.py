@@ -15,10 +15,12 @@ from .client import (
     _AuthMixin,
     _build_request,
     _coerce_request,
+    _deciding_error,
+    _Failure,
     _Identity,
     _OperationsMixin,
 )
-from .errors import ClientError, TremulaError
+from .errors import ClientError, NotSentError, TremulaError
 from .frame import Request
 from .router import ShardRouter
 
@@ -62,6 +64,21 @@ WRITE_OPS: frozenset[str] = frozenset(
         "touch",
     }
 )
+
+
+def _is_roll_back(request: Request) -> bool:
+    """Whether a request goes back to the former version of a plugin.
+
+    Doing that twice leads back, and there is no ``write_id`` for it, so it must not be repeated
+    once it may have been sent.
+    """
+    former = request.opts.get("former") if request.opts else None
+    return request.op == "plugin.attach" and former is not None and former is not False
+
+
+def _is_unsent(error: BaseException) -> bool:
+    """Whether a request with this error certainly hasn't reached a node."""
+    return isinstance(error, NotSentError) or getattr(error, "_tremula_unsent", False)
 
 
 def _clock_ms() -> float:
@@ -206,9 +223,12 @@ class _PeerPool:
         self._connect_timeout = connect_timeout
         self._lock = threading.Lock()
         self._peers: dict[str, _PeerEntry] = {}
+        self._closed = False
 
     def _entry(self, node_id: str) -> _PeerEntry:
         with self._lock:
+            if self._closed:
+                raise NotSentError("ClusterClient is closed")
             entry = self._peers.get(node_id)
             if entry is None:
                 entry = _PeerEntry()
@@ -232,6 +252,11 @@ class _PeerPool:
                 tls_name=node.tls_name,
                 connect_timeout=self._connect_timeout,
             )
+            with self._lock:
+                dropped = self._peers.get(node.id) is not entry
+            if dropped:
+                client.close()
+                raise NotSentError(f"The connection to node {node.id} was dropped")
             entry.client = client
             return client
 
@@ -254,6 +279,9 @@ class _PeerPool:
             self.drop(nid)
 
     def close_all(self) -> None:
+        """Close all connections, for good."""
+        with self._lock:
+            self._closed = True
         self.keep_only(())
 
 
@@ -545,7 +573,12 @@ class ClusterClient(_AuthMixin):
             self._outstanding[fid] = now
         self._ensure_watcher()
         try:
-            return fn(self._peers.get(node))
+            try:
+                client = self._peers.get(node)
+            except OSError as exc:
+                exc._tremula_unsent = True  # type: ignore[attr-defined]
+                raise
+            return fn(client)
         except OSError:
             self._record_failure(node.id)
             raise
@@ -652,6 +685,8 @@ class ClusterClient(_AuthMixin):
         return self.call_request(req)
 
     def call_request(self, request: Request) -> Any:
+        if self._closed:
+            raise NotSentError("ClusterClient is closed")
         if request.op in WRITE_OPS:
             return self._write(request)
 
@@ -663,11 +698,13 @@ class ClusterClient(_AuthMixin):
                 slot = self._slot_of(request, snap.router)
                 node = self._target(snap, request, slot, False)
                 return self._send_to(node, lambda c: c.call_request(request))
-            except ClientError as exc:
-                if exc.code != "TRYAGAIN" or attempts >= self.ATTEMPTS:
-                    raise
-            except OSError:
-                if attempts >= self.ATTEMPTS:
+            except (ClientError, OSError) as exc:
+                if (
+                    not self._is_temporary(exc)
+                    or self._closed
+                    or attempts >= self.ATTEMPTS
+                    or (_is_roll_back(request) and not _is_unsent(exc))
+                ):
                     raise
             self._try_elsewhere(attempts)
 
@@ -704,6 +741,8 @@ class ClusterClient(_AuthMixin):
 
     def pipeline(self, requests: Sequence[Request | Sequence[Any]]) -> list[Any]:
         """Execute requests across cluster nodes in parallel, returning ordered results."""
+        if self._closed:
+            raise NotSentError("ClusterClient is closed")
         coerced = [_coerce_request(r) for r in requests]
         total = len(coerced)
         results: list[Any] = [None] * total
@@ -724,19 +763,21 @@ class ClusterClient(_AuthMixin):
                 identified.append(wid.attach(req))
 
         remaining = list(range(total))
+        failure: BaseException | None = None
         try:
             def attempt() -> None:
-                nonlocal remaining
+                nonlocal remaining, failure
                 cur = self._snapshot
                 cur_slots = (
                     slots
                     if cur.router is snap.router
                     else [self._slot_of(req, cur.router) for req in coerced]
                 )
-                remaining, temp_err = self._run_groups(
+                remaining, temp_err, failure = self._run_groups(
                     cur, identified, cur_slots, remaining, results
                 )
-                if temp_err is not None:
+                # The final one isn't raised here, because even TRYAGAIN can be final.
+                if failure is None and temp_err is not None:
                     raise temp_err
 
             self._repeat_until_done(attempt)
@@ -744,6 +785,8 @@ class ClusterClient(_AuthMixin):
             for wids, wid in taken:
                 wids.answered(wid)
 
+        if failure is not None:
+            raise failure
         return results
 
     def _by_target(
@@ -770,13 +813,19 @@ class ClusterClient(_AuthMixin):
             groups.setdefault(node, []).append(i)
         return groups
 
-    def _run_group(
-        self, node: NodeInfo, batch: list[Request]
-    ) -> tuple[bool, Any]:
+    def _run_group(self, node: NodeInfo, batch: list[Request]) -> list[Any]:
+        """What became of each request: its result, or a ``_Failure``."""
+
+        def send(client: Client) -> list[Any]:
+            outcomes = client._pipeline_outcomes(batch)
+            if isinstance(_deciding_error(outcomes), OSError):
+                self._record_failure(node.id)
+            return outcomes
+
         try:
-            return True, self._send_to(node, lambda c: c.pipeline(batch))
+            return self._send_to(node, send)
         except BaseException as exc:
-            return False, exc
+            return [_Failure(exc)] * len(batch)
 
     def _run_groups(
         self,
@@ -785,30 +834,47 @@ class ClusterClient(_AuthMixin):
         slots: list[int | None],
         indices: list[int],
         results: list[Any],
-    ) -> tuple[list[int], BaseException | None]:
+    ) -> tuple[list[int], BaseException | None, BaseException | None]:
         groups = self._by_target(snap, requests, slots, indices)
         failed: list[int] = []
         temporary: BaseException | None = None
         final: BaseException | None = None
 
+        def evaluate(group: list[int], outcomes: list[Any]) -> None:
+            nonlocal temporary, final
+            error = _deciding_error(outcomes)
+            again = error is not None and self._is_temporary(error)
+            if again:
+                temporary = error
+            elif error is not None:
+                final = error
+            for pos, idx in enumerate(group):
+                sent = pos < len(outcomes)
+                outcome = outcomes[pos] if sent else None
+                failure = outcome.error if isinstance(outcome, _Failure) else None
+                if again and not (
+                    _is_roll_back(requests[idx])
+                    and sent
+                    and not (failure is not None and _is_unsent(failure))
+                ):
+                    # All of the group, to keep the order. What was done already is recognised
+                    # by its `write_id`.
+                    failed.append(idx)
+                elif failure is None:
+                    results[idx] = outcome
+                elif again:
+                    # The error of another request says nothing about whether this one was
+                    # carried out.
+                    final = failure
+
         if len(groups) == 1:
             node, group = next(iter(groups.items()))
-            batch = [requests[i] for i in group]
-            ok, res = self._run_group(node, batch)
-            if ok:
-                for idx, val in zip(group, res):
-                    results[idx] = val
-            elif self._is_temporary(res):
-                temporary = res
-                failed.extend(group)
-            else:
-                final = res
+            evaluate(group, self._run_group(node, [requests[i] for i in group]))
         else:
-            done_q: queue.Queue[tuple[list[int], bool, Any]] = queue.Queue()
+            done_q: queue.Queue[tuple[list[int], list[Any]]] = queue.Queue()
 
             def worker(n: NodeInfo, g: list[int], b: list[Request]) -> None:
-                ok, res = self._run_group(n, b)
-                done_q.put((g, ok, res))
+                done_q.put((g, self._run_group(n, b)))
 
             for node, group in groups.items():
                 batch = [requests[i] for i in group]
@@ -820,15 +886,7 @@ class ClusterClient(_AuthMixin):
                 ).start()
 
             for _ in range(len(groups)):
-                group, ok, res = done_q.get()
-                if ok:
-                    for idx, val in zip(group, res):
-                        results[idx] = val
-                elif self._is_temporary(res):
-                    temporary = res
-                    failed.extend(group)
-                else:
-                    final = res
+                evaluate(*done_q.get())
 
         now = _clock_ms()
         for i in indices:
@@ -837,10 +895,8 @@ class ClusterClient(_AuthMixin):
                 if slot is not None:
                     snap.mark_written(slot, now)
 
-        if final is not None:
-            raise final
         failed.sort()
-        return failed, temporary
+        return failed, temporary, final
 
 
 class IdentifiedClusterClient(_OperationsMixin):
