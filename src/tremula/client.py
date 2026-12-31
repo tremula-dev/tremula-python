@@ -1494,6 +1494,18 @@ def _deciding_error(outcomes: list[Any]) -> BaseException | None:
     return lost or (errors[0] if errors else None)
 
 
+def _maybe_sent(error: BaseException) -> BaseException:
+    """The error of something of which a part, or an earlier attempt, may have been sent.
+
+    A ``NotSentError`` would promise that it had no effect.
+    """
+    if not isinstance(error, NotSentError):
+        return error
+    lost = OSError(str(error))
+    lost.__cause__ = error
+    return lost
+
+
 class Client(_AuthMixin, _ConnectionOperationsMixin):
     """Thread-safe multiplexed binary CBOR client for Tremula.
 
@@ -1639,7 +1651,11 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
         outcomes = self._pipeline_outcomes([_coerce_request(r) for r in requests])
         error = _deciding_error(outcomes)
         if error is not None:
-            raise error
+            sent = any(
+                not (isinstance(outcome, _Failure) and isinstance(outcome.error, NotSentError))
+                for outcome in outcomes
+            )
+            raise _maybe_sent(error) if sent else error
         return outcomes
 
     def _pipeline_outcomes(self, requests: list[Request]) -> list[Any]:
