@@ -466,7 +466,92 @@ def test_each_request_of_a_pipeline_is_judged_by_its_own_error(
         server.failures.append(failure)
         with pytest.raises(OSError):
             cluster.pipeline([WRITE, BACK])
-        assert _ops(server) == ["set"]
+        assert _ops(server) == ["set", "set"]
+
+
+def test_nothing_in_a_pipeline_that_changes_plugins_is_repeated(
+    server: FakeServer, cluster: ClusterClient
+) -> None:
+    attach = Request("plugin.attach", opts={"pattern": "a.*", "name": "x"})
+    # Attaching again would undo the roll back.
+    server.failures.extend(["TRYAGAIN", "ok", "TRYAGAIN"])
+    with pytest.raises(ClientError, match="TRYAGAIN"):
+        cluster.pipeline([attach, BACK, WRITE])
+    assert _ops(server) == ["plugin.attach", "plugin.attach", "set", "set"]
+
+    for op in ("plugin.attach", "plugin.detach", "plugin.prune"):
+        change = Request(op, opts=attach.opts)
+        server.failures.extend(["ok", "TRYAGAIN", "TRYAGAIN"])
+        assert len(cluster.pipeline([change, WRITE])) == 2
+        assert _ops(server) == [op, "set", "set", "set"]
+
+        # The answer to the first one is lost.
+        server.failures.extend(["ignore", "hang up"])
+        with pytest.raises(OSError):
+            cluster.pipeline([change, WRITE])
+        assert _ops(server) == [op, "set", "set"]
+
+
+def test_the_rest_of_a_long_pipeline_is_sent_after_a_plugin_change_that_has_failed(
+    server: FakeServer, cluster: ClusterClient
+) -> None:
+    server.failures.append("TRYAGAIN")
+    with pytest.raises(ClientError, match="TRYAGAIN"):
+        cluster.pipeline([Request("plugin.prune")] + [Request("ping")] * 16_383 + [WRITE])
+    ops = _ops(server)
+    assert (ops.count("plugin.prune"), ops.count("set")) == (1, 1)
+
+
+@pytest.mark.parametrize("sent", [True, False])
+@pytest.mark.parametrize(
+    "action",
+    [lambda c: c.get("a"), lambda c: c.set("a", 1), lambda c: c.pipeline([WRITE])],
+)
+def test_not_sent_is_not_claimed_after_an_attempt_that_was(
+    action: Any,
+    sent: bool,
+    server: FakeServer,
+    cluster: ClusterClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    get = cluster._peers.get
+    attempts = 0
+
+    def get_once(node: Any) -> Client:
+        nonlocal attempts
+        attempts += 1
+        if sent and attempts == 1:
+            return get(node)
+        cluster.close()
+        raise NotSentError("dropped")
+
+    monkeypatch.setattr(cluster._peers, "get", get_once)
+    if sent:
+        server.failures.append("TRYAGAIN")
+    with pytest.raises(OSError, match="dropped") as raised:
+        action(cluster)
+    assert isinstance(raised.value, NotSentError) != sent
+    assert len(server.seen) == sent
+
+
+def test_not_sent_is_not_claimed_for_a_pipeline_of_which_a_portion_was(
+    server: FakeServer, client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    send = client._pipeline_batch
+
+    def send_and_close(chunk: list[Request]) -> list[Any]:
+        outcomes = send(chunk)
+        client.close()
+        return outcomes
+
+    monkeypatch.setattr(client, "_pipeline_batch", send_and_close)
+    pings = [Request("ping")] * 16_385
+    with pytest.raises(OSError) as raised:
+        client.pipeline(pings)
+    assert not isinstance(raised.value, NotSentError)
+    assert len(server.seen) == 16_384
+    with pytest.raises(NotSentError):
+        client.pipeline(pings)
 
 
 def test_a_roll_back_is_repeated_if_an_earlier_portion_kept_it_from_being_sent(

@@ -7,7 +7,7 @@ import ssl
 import threading
 import time
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .client import (
@@ -18,6 +18,7 @@ from .client import (
     _deciding_error,
     _Failure,
     _Identity,
+    _maybe_sent,
     _OperationsMixin,
 )
 from .errors import ClientError, NotSentError, TremulaError
@@ -66,6 +67,11 @@ WRITE_OPS: frozenset[str] = frozenset(
 )
 
 
+# In a pipeline, these must not be repeated once they may have been sent: after an attach and a
+# roll back, a repeated attach would undo the roll back.
+_PLUGIN_CHANGES = frozenset({"plugin.attach", "plugin.detach", "plugin.prune"})
+
+
 def _is_roll_back(request: Request) -> bool:
     """Whether a request goes back to the former version of a plugin.
 
@@ -83,6 +89,20 @@ def _is_unsent(error: BaseException) -> bool:
 
 def _clock_ms() -> float:
     return time.monotonic() * 1000.0
+
+
+@dataclass(slots=True)
+class _Attempt:
+    """What became of an attempt to send a pipeline."""
+
+    failed: list[int] = field(default_factory=list)
+    """Those that have to be sent again after ``temporary``."""
+    temporary: BaseException | None = None
+    final: BaseException | None = None
+    plugin_error: BaseException | None = None
+    """Of a plugin change, which is final too, but doesn't keep the others from going on."""
+    sent: bool = False
+    """Whether any of it may have been sent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,16 +679,20 @@ class ClusterClient(_AuthMixin):
             else None
         )
         attempts = 0
+        sent = False
         while True:
             attempts += 1
             try:
                 return action()
             except (ClientError, OSError) as exc:
+                sent = sent or not _is_unsent(exc)
                 if (
                     not self._is_temporary(exc)
                     or self._closed
                     or (deadline is not None and _clock_ms() > deadline)
                 ):
+                    if sent:
+                        raise _maybe_sent(exc)
                     raise
             self._try_elsewhere(attempts)
 
@@ -691,6 +715,7 @@ class ClusterClient(_AuthMixin):
             return self._write(request)
 
         attempts = 0
+        sent = False
         while True:
             attempts += 1
             try:
@@ -699,12 +724,15 @@ class ClusterClient(_AuthMixin):
                 node = self._target(snap, request, slot, False)
                 return self._send_to(node, lambda c: c.call_request(request))
             except (ClientError, OSError) as exc:
+                sent = sent or not _is_unsent(exc)
                 if (
                     not self._is_temporary(exc)
                     or self._closed
                     or attempts >= self.ATTEMPTS
                     or (_is_roll_back(request) and not _is_unsent(exc))
                 ):
+                    if sent:
+                        raise _maybe_sent(exc)
                     raise
             self._try_elsewhere(attempts)
 
@@ -740,7 +768,11 @@ class ClusterClient(_AuthMixin):
                 wids.answered(wid)
 
     def pipeline(self, requests: Sequence[Request | Sequence[Any]]) -> list[Any]:
-        """Execute requests across cluster nodes in parallel, returning ordered results."""
+        """Execute requests across cluster nodes in parallel, returning ordered results.
+
+        What changes plugins isn't repeated if it may have been carried out. After an error,
+        ``plugin_list`` tells whether it was.
+        """
         if self._closed:
             raise NotSentError("ClusterClient is closed")
         coerced = [_coerce_request(r) for r in requests]
@@ -764,29 +796,37 @@ class ClusterClient(_AuthMixin):
 
         remaining = list(range(total))
         failure: BaseException | None = None
+        plugin_failure: BaseException | None = None
+        sent = False
         try:
             def attempt() -> None:
-                nonlocal remaining, failure
+                nonlocal remaining, plugin_failure, sent
                 cur = self._snapshot
                 cur_slots = (
                     slots
                     if cur.router is snap.router
                     else [self._slot_of(req, cur.router) for req in coerced]
                 )
-                remaining, temp_err, failure = self._run_groups(
-                    cur, identified, cur_slots, remaining, results
-                )
-                # The final one isn't raised here, because even TRYAGAIN can be final.
-                if failure is None and temp_err is not None:
-                    raise temp_err
+                outcome = self._run_groups(cur, identified, cur_slots, remaining, results)
+                sent = sent or outcome.sent
+                # Not raised here, because even TRYAGAIN is final for these, and the others go on.
+                plugin_failure = plugin_failure or outcome.plugin_error
+                if outcome.final is not None:
+                    raise outcome.final
+                remaining = outcome.failed
+                if outcome.temporary is not None:
+                    raise outcome.temporary
 
             self._repeat_until_done(attempt)
+        except Exception as exc:
+            failure = exc
         finally:
             for wids, wid in taken:
                 wids.answered(wid)
 
+        failure = plugin_failure or failure
         if failure is not None:
-            raise failure
+            raise _maybe_sent(failure) if sent else failure
         return results
 
     def _by_target(
@@ -834,38 +874,41 @@ class ClusterClient(_AuthMixin):
         slots: list[int | None],
         indices: list[int],
         results: list[Any],
-    ) -> tuple[list[int], BaseException | None, BaseException | None]:
+    ) -> _Attempt:
         groups = self._by_target(snap, requests, slots, indices)
-        failed: list[int] = []
-        temporary: BaseException | None = None
-        final: BaseException | None = None
+        result = _Attempt()
 
         def evaluate(group: list[int], outcomes: list[Any]) -> None:
-            nonlocal temporary, final
-            error = _deciding_error(outcomes)
-            again = error is not None and self._is_temporary(error)
-            if again:
-                temporary = error
-            elif error is not None:
-                final = error
-            for pos, idx in enumerate(group):
-                sent = pos < len(outcomes)
-                outcome = outcomes[pos] if sent else None
-                failure = outcome.error if isinstance(outcome, _Failure) else None
-                if again and not (
-                    _is_roll_back(requests[idx])
-                    and sent
-                    and not (failure is not None and _is_unsent(failure))
-                ):
-                    # All of the group, to keep the order. What was done already is recognised
-                    # by its `write_id`.
-                    failed.append(idx)
-                elif failure is None:
+            others: list[tuple[int, Any]] = []
+            refusal: BaseException | None = None
+            for idx, outcome in zip(group, outcomes):
+                error = outcome.error if isinstance(outcome, _Failure) else None
+                sent = error is None or not _is_unsent(error)
+                result.sent = result.sent or sent
+                if not sent or requests[idx].op not in _PLUGIN_CHANGES:
+                    others.append((idx, outcome))
+                elif error is not None:
+                    refusal = refusal or error
+                else:
                     results[idx] = outcome
-                elif again:
-                    # The error of another request says nothing about whether this one was
-                    # carried out.
-                    final = failure
+            result.plugin_error = result.plugin_error or refusal
+
+            missing = group[len(outcomes) :]
+            error = _deciding_error([outcome for _, outcome in others])
+            if error is None and missing:
+                # What has kept them from being sent.
+                error = refusal
+            if error is not None and self._is_temporary(error):
+                # All of them, to keep the order. What was done already is recognised by its
+                # `write_id`.
+                result.failed.extend(idx for idx, _ in others)
+                result.failed.extend(missing)
+                result.temporary = error
+                return
+            result.final = result.final or error
+            for idx, outcome in others:
+                if not isinstance(outcome, _Failure):
+                    results[idx] = outcome
 
         if len(groups) == 1:
             node, group = next(iter(groups.items()))
@@ -895,8 +938,8 @@ class ClusterClient(_AuthMixin):
                 if slot is not None:
                     snap.mark_written(slot, now)
 
-        failed.sort()
-        return failed, temporary, final
+        result.failed.sort()
+        return result
 
 
 class IdentifiedClusterClient(_OperationsMixin):
