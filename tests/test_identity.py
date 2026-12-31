@@ -38,6 +38,8 @@ class FakeServer:
         # "ignore", or "ok".
         self.failures: list[str] = []
         self.connections = 0
+        # The nodes of its cluster.
+        self.nodes = [self]
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port: int = self._listener.getsockname()[1]
         self._sockets: list[socket.socket] = []
@@ -113,7 +115,10 @@ class FakeServer:
             "slot_count": 256,
             "default_depth": 1,
             "rules": {},
-            "nodes": {"n1": {"host": "127.0.0.1", "port": self.port}},
+            "nodes": {
+                f"n{i}": {"host": "127.0.0.1", "port": node.port}
+                for i, node in enumerate(self.nodes, 1)
+            },
             "slots": [{"primary": "n1", "in_sync": []}] * 256,
         }
 
@@ -490,6 +495,26 @@ def test_nothing_in_a_pipeline_that_changes_plugins_is_repeated(
         with pytest.raises(OSError):
             cluster.pipeline([change, WRITE])
         assert _ops(server) == [op, "set", "set"]
+
+
+def test_everything_for_plugins_in_a_pipeline_goes_to_one_node_in_its_order(
+    server: FakeServer, cluster: ClusterClient
+) -> None:
+    nodes = [server, FakeServer(), FakeServer()]
+    for node in nodes:
+        node.nodes = nodes
+    try:
+        cluster.refresh()
+        names = ["put", "attach", "list", "attach", "detach", "prune"]
+        ops = [f"plugin.{name}" for name in names]
+        for i in range(10):
+            cluster.pipeline([r for op in ops for r in (Request(op), Request("get", f"k{i}"))])
+            seen = [[op for op in _ops(node) if op.startswith("plugin.")] for node in nodes]
+            assert [each for each in seen if each] == [ops]
+    finally:
+        cluster.close()
+        for node in nodes[1:]:
+            node.close()
 
 
 def test_the_rest_of_a_long_pipeline_is_sent_after_a_plugin_change_that_has_failed(
