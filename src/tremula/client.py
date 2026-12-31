@@ -1335,7 +1335,7 @@ class Client(_OperationsMixin):
         waiter = _PendingWaiter()
         frame_id = self._register(1, lambda new_id: self._pending.__setitem__(new_id, waiter))
         try:
-            self._write_requests(frame_id, flags, (request,))
+            self._write_payloads(frame_id, flags, (request.encode_payload(),))
             frame = self._await_waiter(waiter, timeout)
             return self._unwrap_frame(frame)
         except BaseException:
@@ -1364,7 +1364,7 @@ class Client(_OperationsMixin):
             if self._closed:
                 raise NotSentError(self._close_reason or "Connection closed")
         req = op if isinstance(op, Request) else Request(op=op, path=path, value=value, opts=opts)
-        self._write_requests(CONNECTION_ID, FrameFlags.NO_REPLY, (req,))
+        self._write_payloads(CONNECTION_ID, FrameFlags.NO_REPLY, (req.encode_payload(),))
 
     def pipeline(self, requests: Sequence[Request | Sequence[Any]]) -> list[Any]:
         """Send requests pipelined in coalesced writes and return ordered results."""
@@ -1380,6 +1380,8 @@ class Client(_OperationsMixin):
         return results
 
     def _pipeline_batch(self, chunk: list[Request]) -> list[Any]:
+        # Before anything is sent, so that a value that can't be encoded doesn't end the connection.
+        payloads = [request.encode_payload() for request in chunk]
         count = len(chunk)
         batch_holder: list[_PipelineBatch] = []
 
@@ -1391,7 +1393,7 @@ class Client(_OperationsMixin):
         base_id = self._register(count, register_batch)
         batch = batch_holder[0]
         try:
-            self._write_requests(base_id, FrameFlags.NONE, chunk)
+            self._write_payloads(base_id, FrameFlags.NONE, payloads)
         except BaseException as exc:
             self._shut_down(f"Pipeline was interrupted: {exc}")
             raise
@@ -1442,7 +1444,7 @@ class Client(_OperationsMixin):
         frame_id = self._register(1, register_sub)
         sub = sub_holder[0]
         try:
-            self._write_requests(frame_id, flags, (request,))
+            self._write_payloads(frame_id, flags, (request.encode_payload(),))
             frame = self._await_waiter(waiter, None)
             sub._acknowledge(self._unwrap_frame(frame))
             return sub
@@ -1514,15 +1516,15 @@ class Client(_OperationsMixin):
                 )
         return highest
 
-    def _write_requests(
-        self, start_id: int, flags: FrameFlags, requests: Iterable[Request]
+    def _write_payloads(
+        self, start_id: int, flags: FrameFlags, payloads: Iterable[bytes]
     ) -> None:
         with self._write_lock:
             buf = bytearray()
             next_id = start_id
             try:
-                for req in requests:
-                    frame = req.to_frame(next_id, flags)
+                for payload in payloads:
+                    frame = Frame(FrameType.REQUEST, flags, next_id, payload)
                     frame.encode_into(buf)
                     if len(buf) >= _WRITE_CHUNK_BYTES:
                         self._sock.sendall(buf)
