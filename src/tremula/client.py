@@ -1621,16 +1621,12 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
         timeout: float | None = None,
     ) -> Any:
         flags = FrameFlags.FORWARDED if forwarded else FrameFlags.NONE
+        payload = request.encode_payload()
         waiter = _PendingWaiter()
         frame_id = self._register(1, lambda new_id: self._pending.__setitem__(new_id, waiter))
-        try:
-            self._write_payloads(frame_id, flags, (request.encode_payload(),))
-            frame = self._await_waiter(waiter, timeout)
-            return self._unwrap_frame(frame)
-        except BaseException:
-            with self._state_lock:
-                self._pending.pop(frame_id, None)
-            raise
+        self._write_payloads(frame_id, flags, (payload,))
+        # If this is interrupted, the id stays in use until the late reply has arrived.
+        return self._unwrap_frame(self._await_waiter(waiter, timeout))
 
     def send_no_reply(
         self,
@@ -1688,9 +1684,9 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
         batch = batch_holder[0]
         try:
             self._write_payloads(base_id, FrameFlags.NONE, payloads)
-        except OSError:
-            # The connection is closed, so nobody has to wait. Some may have been answered already.
-            pass
+        except OSError as exc:
+            # So that nobody has to wait. Some may have been answered already.
+            self._shut_down(str(exc) or "Write failed")
         except BaseException as exc:
             self._shut_down(f"Pipeline was interrupted: {exc}")
             raise
@@ -1716,6 +1712,7 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
         forwarded: bool = False,
     ) -> Subscription:
         flags = FrameFlags.FORWARDED if forwarded else FrameFlags.NONE
+        payload = request.encode_payload()
         waiter = _PendingWaiter()
         sub_holder: list[Subscription] = []
         sub_path = request.path if isinstance(request.path, str) else "."
@@ -1728,18 +1725,31 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
 
         frame_id = self._register(1, register_sub)
         sub = sub_holder[0]
+        self._write_payloads(frame_id, flags, (payload,))
         try:
-            self._write_payloads(frame_id, flags, (request.encode_payload(),))
-            frame = self._await_waiter(waiter, None)
-            sub._acknowledge(self._unwrap_frame(frame))
+            sub._acknowledge(self._unwrap_frame(self._await_waiter(waiter, None)))
             return sub
-        except BaseException:
-            with self._state_lock:
-                self._pending.pop(frame_id, None)
-                if self._subscriptions.get(frame_id) is sub:
-                    del self._subscriptions[frame_id]
-            sub._close()
+        except ClientError:
+            self._release(frame_id)
             raise
+        except BaseException:
+            # The server may send events with this id until it is told not to.
+            sub._close()
+            threading.Thread(
+                target=self._abandon,
+                args=(waiter, sub),
+                name="tremula-unsub",
+                daemon=True,
+            ).start()
+            raise
+
+    def _abandon(self, waiter: _PendingWaiter, sub: Subscription) -> None:
+        """End a subscription that nobody has got, once it is known whether there is one."""
+        waiter.event.wait()
+        if waiter.frame is not None and waiter.frame.frame_type == FrameType.ERROR:
+            self._release(sub.id)
+        else:
+            self._safe_unsubscribe(sub)
 
     def unsubscribe(self, sub: Subscription) -> bool:
         """End a subscription and release its request id. Returns False if already ended."""
@@ -1778,6 +1788,14 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
             record(base)
             return base
 
+    def _release(self, frame_id: int) -> None:
+        """Free an id that nothing will arrive for anymore."""
+        with self._state_lock:
+            self._pending.pop(frame_id, None)
+            sub = self._subscriptions.pop(frame_id, None)
+        if sub is not None:
+            sub._close()
+
     def _highest_id_in_use(self, base: int, count: int) -> int | None:
         last = base + count - 1
         highest: int | None = None
@@ -1804,23 +1822,34 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
     def _write_payloads(
         self, start_id: int, flags: FrameFlags, payloads: Iterable[bytes]
     ) -> None:
-        with self._write_lock:
-            buf = bytearray()
-            next_id = start_id
-            try:
-                for payload in payloads:
-                    frame = Frame(FrameType.REQUEST, flags, next_id, payload)
-                    frame.encode_into(buf)
-                    if len(buf) >= _WRITE_CHUNK_BYTES:
+        started = False
+        try:
+            with self._write_lock:
+                buf = bytearray()
+                next_id = start_id
+                try:
+                    for payload in payloads:
+                        frame = Frame(FrameType.REQUEST, flags, next_id, payload)
+                        frame.encode_into(buf)
+                        if len(buf) >= _WRITE_CHUNK_BYTES:
+                            started = True
+                            self._sock.sendall(buf)
+                            buf.clear()
+                        if next_id != CONNECTION_ID:
+                            next_id = (next_id + 1) & 0xFFFF
+                    if buf:
+                        started = True
                         self._sock.sendall(buf)
-                        buf.clear()
-                    if next_id != CONNECTION_ID:
-                        next_id = (next_id + 1) & 0xFFFF
-                if buf:
-                    self._sock.sendall(buf)
-            except OSError as exc:
-                self._shut_down(str(exc) or "Write failed")
-                raise
+                except BaseException as exc:
+                    # Before anyone else can write: a part of a frame may have been sent, for
+                    # example if this was interrupted.
+                    if started:
+                        self._shut_down(str(exc) or "Write failed")
+                    raise
+        except BaseException:
+            if not started:
+                self._release(start_id)
+            raise
 
     def _await_waiter(
         self, waiter: _PendingWaiter, timeout: float | None
