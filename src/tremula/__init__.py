@@ -2,8 +2,15 @@
 
 from . import cbor, mapper
 from .cbor import TremulaSet
-from .client import DEFAULT_PORT, Client
-from .cluster_client import WRITE_OPS, ClusterClient, NodeInfo, WriteId, WriteIds
+from .client import DEFAULT_PORT, Client, IdentifiedClient
+from .cluster_client import (
+    WRITE_OPS,
+    ClusterClient,
+    IdentifiedClusterClient,
+    NodeInfo,
+    WriteId,
+    WriteIds,
+)
 from .errors import (
     ClientError,
     InvalidPathError,
@@ -43,6 +50,8 @@ __all__ = [
     "Frame",
     "FrameFlags",
     "FrameType",
+    "IdentifiedClient",
+    "IdentifiedClusterClient",
     "InvalidPathError",
     "NodeInfo",
     "NotSentError",

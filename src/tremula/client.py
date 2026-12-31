@@ -88,6 +88,21 @@ def _merge_opts(
     return out or None
 
 
+def _build_request(
+    op: str | Request,
+    path: str | bytes | None,
+    value: Any,
+    opts: dict[str, Any] | None,
+    params: Sequence[Any] | None,
+) -> Request:
+    if isinstance(op, Request):
+        return op
+    if params is not None:
+        opts = dict(opts) if opts is not None else {}
+        opts["params"] = list(params)
+    return Request(op=op, path=path, value=value, opts=opts)
+
+
 class _OperationsMixin:
     """Shared convenience operations implemented over `self.call(...)`."""
 
@@ -107,12 +122,8 @@ class _OperationsMixin:
     def ping(self, msg: Any = None) -> Any:
         return self.call("ping", value=msg)
 
-    def hello(self, token: str | None = None) -> dict[str, Any]:
-        opts = {"token": token} if token is not None else None
-        return self.call("hello", opts=opts)
-
-    def auth(self, token: str) -> dict[str, Any]:
-        return self.call("auth", value=token)
+    def hello(self) -> dict[str, Any]:
+        return self.call("hello")
 
     def info(self) -> dict[str, Any]:
         return self.call("info")
@@ -1161,6 +1172,266 @@ class _OperationsMixin:
         opts = _merge_opts(_build_opts(consistency=consistency), extra)
         return self.call("index.query", value=value, opts=opts)
 
+    # --- Objects ---
+
+    def call_method(
+        self,
+        path: str,
+        arguments: Any = None,
+        *,
+        consistency: str | None = None,
+    ) -> Any:
+        """Have an object do something. ``path`` ends with the name of the method.
+
+        ``arguments`` is a dict, or anything that maps to one. Unless ``consistency`` says
+        something else, this waits in a cluster until the effects are durable.
+
+        Raises ``ClientError`` with the code ``REFUSED`` if the method returned an error.
+        Nothing has changed then.
+        """
+        return self.call(
+            "call",
+            path=path,
+            value=to_value(arguments),
+            opts=_build_opts(consistency=consistency),
+        )
+
+    def gate_check(self, path: str = ".", examples: int = 20) -> dict[str, Any]:
+        """Ask the gates whether what is at ``path`` already would be accepted.
+
+        Changes nothing.
+        """
+        return self.call("gate.check", path=path, opts={"examples": examples})
+
+    # --- Plugins ---
+
+    def plugin_put(self, data: bytes) -> str:
+        """Upload a component or its settings.
+
+        Returns the hash that ``plugin_attach`` needs.
+        """
+        return self.call("plugin.put", value=data)["digest"]
+
+    def plugin_attach(
+        self,
+        pattern: str,
+        name: str,
+        component: str | None = None,
+        settings: str | None = None,
+        *,
+        report: bool | None = None,
+        instructions: int | None = None,
+        isolated: bool | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Attach a component to the objects at ``pattern``.
+
+        This replaces the one with the same pattern and name. ``component`` and ``settings``
+        are hashes from ``plugin_put``. Without ``component``, everything that isn't given
+        stays as it is. With ``report``, it only counts what it would refuse.
+
+        Returns once all nodes use it, which can take more than 30 seconds. If it validates
+        changes, everything that is there already is checked first. If any of that is refused,
+        this raises ``ClientError`` with the code ``INVALIDDATA`` and changes nothing, unless
+        ``force`` is true.
+        """
+        opts: dict[str, Any] = {"pattern": pattern, "name": name}
+        if component is not None:
+            opts["component"] = component
+        if settings is not None:
+            opts["settings"] = settings
+        if report is not None:
+            opts["mode"] = "report" if report else "enforce"
+        if instructions is not None:
+            opts["instructions"] = instructions
+        if isolated is not None:
+            opts["isolated"] = isolated
+        if force:
+            opts["force"] = True
+        return self.call("plugin.attach", opts=opts)
+
+    def plugin_roll_back(
+        self, pattern: str, name: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        """Go back to the version of a plugin that was there before.
+
+        Doing it twice leads back.
+        """
+        opts: dict[str, Any] = {"pattern": pattern, "name": name, "former": True}
+        if force:
+            opts["force"] = True
+        return self.call("plugin.attach", opts=opts)
+
+    def plugin_detach(self, pattern: str, name: str) -> dict[str, Any]:
+        return self.call("plugin.detach", opts={"pattern": pattern, "name": name})
+
+    def plugin_list(self) -> dict[str, Any]:
+        """What is attached, and which nodes can use it."""
+        return self.call("plugin.list")
+
+    def plugin_prune(self) -> list[str]:
+        """Delete components and settings that aren't attached, and weren't until the last change.
+
+        Returns their hashes.
+        """
+        return self.call("plugin.prune")["deleted"]
+
+
+class _AuthMixin(_OperationsMixin):
+    """What concerns the connections of a client, and so isn't for its views."""
+
+    def hello(self, token: str | None = None) -> dict[str, Any]:
+        opts = {"token": token} if token is not None else None
+        return self.call("hello", opts=opts)
+
+    def auth(self, token: str) -> dict[str, Any]:
+        return self.call("auth", value=token)
+
+
+class _ConnectionOperationsMixin(_OperationsMixin):
+    """What a single connection can do besides ``_OperationsMixin``.
+
+    Everything here is sent with ``call_request`` or ``_subscribe``.
+    """
+
+    def call_request(
+        self,
+        request: Request,
+        *,
+        forwarded: bool = False,
+        timeout: float | None = None,
+    ) -> Any:
+        raise NotImplementedError
+
+    def _subscribe(
+        self,
+        request: Request,
+        *,
+        buffer_size: int = 64,
+        forwarded: bool = False,
+    ) -> Subscription:
+        raise NotImplementedError
+
+    def call(
+        self,
+        op: str | Request,
+        path: str | bytes | None = None,
+        value: Any = None,
+        opts: dict[str, Any] | None = None,
+        *,
+        params: Sequence[Any] | None = None,
+        forwarded: bool = False,
+        timeout: float | None = None,
+    ) -> Any:
+        req = _build_request(op, path, value, opts, params)
+        return self.call_request(req, forwarded=forwarded, timeout=timeout)
+
+    def prepare_path(self, path: str | bytes) -> bytes:
+        """Prepare a path template or binary IR plan and return its 6-byte 'PH' handle."""
+        result = self.call("path.prepare", path=path)
+        if not isinstance(result, bytes):
+            raise ProtocolError(
+                f"Expected bytes handle from path.prepare, got {type(result).__name__}"
+            )
+        return result
+
+    # --- Live Push Subscriptions ---
+
+    def watch(self, path: str = ".", *, buffer_size: int = 64) -> Subscription:
+        return self._subscribe(Request("watch", path=path), buffer_size=buffer_size)
+
+    def stream_follow(
+        self, path: str, after: str = "$", *, buffer_size: int = 64
+    ) -> Subscription:
+        return self._subscribe(
+            Request("stream.follow", path=path, opts={"after": after}),
+            buffer_size=buffer_size,
+        )
+
+    def live_query(
+        self, query_path: str, *, buffer_size: int = 64
+    ) -> Subscription:
+        return self._subscribe(
+            Request("live_query", path=query_path), buffer_size=buffer_size
+        )
+
+
+class _Identity:
+    """Somebody who uses the application, so that a client can do something on their behalf."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, identity: Any) -> None:
+        # A copy, so that changing what was passed in doesn't make this somebody else.
+        self._value = cbor.decode(cbor.encode(to_value(identity)))
+        if self._value is None:
+            raise ValueError(
+                "An identity can't be None. Without one, a request is from the application itself"
+            )
+
+    def on(self, request: Request | Sequence[Any]) -> Request:
+        req = _coerce_request(request)
+        return Request(
+            op=req.op,
+            path=req.path,
+            value=req.value,
+            opts={**(req.opts or {}), "identity": self._value},
+        )
+
+
+class IdentifiedClient(_ConnectionOperationsMixin):
+    """What ``Client.with_identity`` returns.
+
+    It uses the same connection, but all requests have the identity, whatever their own options
+    say. It isn't a ``Client``, so that nothing can be used by mistake that wouldn't add that.
+    """
+
+    def __init__(self, client: Client, identity: Any) -> None:
+        self._client = client
+        self._identity = _Identity(identity)
+
+    def call_request(
+        self,
+        request: Request,
+        *,
+        forwarded: bool = False,
+        timeout: float | None = None,
+    ) -> Any:
+        return self._client.call_request(
+            self._identity.on(request), forwarded=forwarded, timeout=timeout
+        )
+
+    def send_no_reply(
+        self,
+        op: str | Request,
+        path: str | bytes | None = None,
+        value: Any = None,
+        opts: dict[str, Any] | None = None,
+    ) -> None:
+        """See ``Client.send_no_reply``."""
+        self._client.send_no_reply(
+            self._identity.on(_build_request(op, path, value, opts, None))
+        )
+
+    def pipeline(self, requests: Sequence[Request | Sequence[Any]]) -> list[Any]:
+        """See ``Client.pipeline``."""
+        return self._client.pipeline([self._identity.on(r) for r in requests])
+
+    def _subscribe(
+        self,
+        request: Request,
+        *,
+        buffer_size: int = 64,
+        forwarded: bool = False,
+    ) -> Subscription:
+        return self._client._subscribe(
+            self._identity.on(request), buffer_size=buffer_size, forwarded=forwarded
+        )
+
+    def unsubscribe(self, sub: Subscription) -> bool:
+        """See ``Client.unsubscribe``."""
+        return self._client.unsubscribe(sub)
+
 
 class _PendingWaiter:
     __slots__ = ("event", "frame", "error")
@@ -1206,7 +1477,7 @@ class _PipelineBatch:
         self.done.set()
 
 
-class Client(_OperationsMixin):
+class Client(_AuthMixin, _ConnectionOperationsMixin):
     """Thread-safe multiplexed binary CBOR client for Tremula.
 
     A background reader thread demultiplexes Response, Error, and Push frames by id,
@@ -1295,6 +1566,16 @@ class Client(_OperationsMixin):
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def with_identity(self, identity: Any) -> IdentifiedClient:
+        """This client on behalf of somebody who uses the application, such as ``{"user": 17}``.
+
+        What that means is up to the gates of the server. It uses the same connection.
+
+        Raises ``ValueError`` if there is no identity: a request without one is from the
+        application itself, which may do everything that its token allows.
+        """
+        return IdentifiedClient(self, identity)
+
     @property
     def closed(self) -> bool:
         with self._state_lock:
@@ -1302,27 +1583,6 @@ class Client(_OperationsMixin):
 
     def close(self) -> None:
         self._shut_down("Client is closed")
-
-    def call(
-        self,
-        op: str | Request,
-        path: str | bytes | None = None,
-        value: Any = None,
-        opts: dict[str, Any] | None = None,
-        *,
-        params: Sequence[Any] | None = None,
-        forwarded: bool = False,
-        timeout: float | None = None,
-    ) -> Any:
-        if isinstance(op, Request):
-            req = op
-        else:
-            merged_opts = opts
-            if params is not None:
-                merged_opts = dict(opts) if opts is not None else {}
-                merged_opts["params"] = list(params)
-            req = Request(op=op, path=path, value=value, opts=merged_opts)
-        return self.call_request(req, forwarded=forwarded, timeout=timeout)
 
     def call_request(
         self,
@@ -1342,15 +1602,6 @@ class Client(_OperationsMixin):
             with self._state_lock:
                 self._pending.pop(frame_id, None)
             raise
-
-    def prepare_path(self, path: str | bytes) -> bytes:
-        """Prepare a path template or binary IR plan and return its 6-byte 'PH' handle."""
-        result = self.call("path.prepare", path=path)
-        if not isinstance(result, bytes):
-            raise ProtocolError(
-                f"Expected bytes handle from path.prepare, got {type(result).__name__}"
-            )
-        return result
 
     def send_no_reply(
         self,
@@ -1404,24 +1655,6 @@ class Client(_OperationsMixin):
         return [self._unwrap_frame(frame) for frame in batch.frames if frame is not None]
 
     # --- Live Push Subscriptions ---
-
-    def watch(self, path: str = ".", *, buffer_size: int = 64) -> Subscription:
-        return self._subscribe(Request("watch", path=path), buffer_size=buffer_size)
-
-    def stream_follow(
-        self, path: str, after: str = "$", *, buffer_size: int = 64
-    ) -> Subscription:
-        return self._subscribe(
-            Request("stream.follow", path=path, opts={"after": after}),
-            buffer_size=buffer_size,
-        )
-
-    def live_query(
-        self, query_path: str, *, buffer_size: int = 64
-    ) -> Subscription:
-        return self._subscribe(
-            Request("live_query", path=query_path), buffer_size=buffer_size
-        )
 
     def _subscribe(
         self,
