@@ -19,6 +19,7 @@ from tremula import (
     ClientError,
     InvalidPathError,
     NotSentError,
+    ProtocolError,
     Request,
     WrongTypeError,
     tremula_field,
@@ -87,6 +88,15 @@ def client(standalone_port: int) -> Iterator[Client]:
     with Client("127.0.0.1", standalone_port) as c:
         c.flush()
         yield c
+
+
+def test_a_pipeline_that_cannot_be_encoded_leaves_the_connection_alone(
+    client: Client,
+) -> None:
+    with pytest.raises(ProtocolError):
+        client.pipeline([Request("set", "a", 1), Request("set", "b", object())])
+    assert client.closed is False
+    assert client.get("a") is None
 
 
 def test_ping_hello_info_metrics_admin(client: Client) -> None:
