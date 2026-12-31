@@ -839,10 +839,14 @@ class ClusterClient(_AuthMixin):
         written_slots = {
             slots[i] for i in indices if requests[i].op in WRITE_OPS
         }
+        # Those for plugins have no slot. Their order matters, so all of them go to one node.
+        for_plugins = {i for i in indices if requests[i].op.startswith("plugin.")}
+        if for_plugins:
+            written_slots.add(None)
         slot_targets: dict[int | None, NodeInfo] = {}
         groups: dict[NodeInfo, list[int]] = {}
         for i in indices:
-            slot = slots[i]
+            slot = None if i in for_plugins else slots[i]
             if slot in written_slots:
                 node = slot_targets.get(slot)
                 if node is None:
