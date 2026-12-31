@@ -10,7 +10,14 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .client import Client, _coerce_request, _OperationsMixin
+from .client import (
+    Client,
+    _AuthMixin,
+    _build_request,
+    _coerce_request,
+    _Identity,
+    _OperationsMixin,
+)
 from .errors import ClientError, TremulaError
 from .frame import Request
 from .router import ShardRouter
@@ -46,6 +53,7 @@ WRITE_OPS: frozenset[str] = frozenset(
         "ts.add",
         "bit.set",
         "bit.op",
+        "call",
         "batch",
         "flush",
         "del",
@@ -282,7 +290,7 @@ def _iter_request_paths(request: Request) -> Iterable[str]:
                                     yield src
 
 
-class ClusterClient(_OperationsMixin):
+class ClusterClient(_AuthMixin):
     """Topology-aware Tremula cluster client.
 
     Routes writes to slot primaries, eventual reads to in-sync replicas or primaries,
@@ -342,6 +350,10 @@ class ClusterClient(_OperationsMixin):
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def with_identity(self, identity: Any) -> IdentifiedClusterClient:
+        """See ``Client.with_identity``."""
+        return IdentifiedClusterClient(self, identity)
 
     @property
     def epoch(self) -> int:
@@ -636,14 +648,7 @@ class ClusterClient(_OperationsMixin):
         *,
         params: Sequence[Any] | None = None,
     ) -> Any:
-        if isinstance(op, Request):
-            req = op
-        else:
-            merged_opts = opts
-            if params is not None:
-                merged_opts = dict(opts) if opts is not None else {}
-                merged_opts["params"] = list(params)
-            req = Request(op=op, path=path, value=value, opts=merged_opts)
+        req = _build_request(op, path, value, opts, params)
         return self.call_request(req)
 
     def call_request(self, request: Request) -> Any:
@@ -836,3 +841,30 @@ class ClusterClient(_OperationsMixin):
             raise final
         failed.sort()
         return failed, temporary
+
+
+class IdentifiedClusterClient(_OperationsMixin):
+    """What ``ClusterClient.with_identity`` returns. See ``IdentifiedClient``."""
+
+    def __init__(self, client: ClusterClient, identity: Any) -> None:
+        self._client = client
+        self._identity = _Identity(identity)
+
+    def call(
+        self,
+        op: str | Request,
+        path: str | bytes | None = None,
+        value: Any = None,
+        opts: dict[str, Any] | None = None,
+        *,
+        params: Sequence[Any] | None = None,
+    ) -> Any:
+        req = _build_request(op, path, value, opts, params)
+        return self.call_request(req)
+
+    def call_request(self, request: Request) -> Any:
+        return self._client.call_request(self._identity.on(request))
+
+    def pipeline(self, requests: Sequence[Request | Sequence[Any]]) -> list[Any]:
+        """See ``ClusterClient.pipeline``."""
+        return self._client.pipeline([self._identity.on(r) for r in requests])

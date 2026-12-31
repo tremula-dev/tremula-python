@@ -137,6 +137,35 @@ with ClusterClient(
     print(vals)  # ["ada", "grace"]
 ```
 
+### Identities, Methods and Plugins
+
+On behalf of somebody who uses the application, for clusters with gates that decide about access:
+
+```python
+ada = client.with_identity({"user": 17})
+ada.get("orders.1")  # raises ClientError with the code DENIED if that isn't for them
+```
+
+The identity can be anything that CBOR has, or that `to_value()` turns into it, and only the gates know what it means. A request without one is from the application itself, so `with_identity(None)` raises `ValueError`. The view uses the same connections, and has all operations, pipelines, and subscriptions, but it can't be closed.
+
+Objects can have methods, whose errors have the code `REFUSED`:
+
+```python
+client.call_method("sales.shoes.reserve", {"quantity": 2})
+```
+
+Attaching such a gate, or another component, to objects on all nodes, while they are in use:
+
+```python
+order = client.plugin_put(Path("order.wasm").read_bytes())
+client.plugin_attach("orders.*", "order", order, report=True)  # only counts what it would refuse
+client.gate_check("orders")  # what it would refuse of what is there already
+client.plugin_attach("orders.*", "order", report=False)  # raises if there is anything like that
+client.plugin_roll_back("orders.*", "order")
+```
+
+`plugin_detach()`, `plugin_list()` and `plugin_prune()` do the rest. All of this works the same with `ClusterClient`.
+
 ### Error Hierarchy
 
 ```text
@@ -151,7 +180,7 @@ TremulaError
 
 ## Development & Testing
 
-Run unit and live integration tests (integration tests require a `tremula` binary via `TREMULA_BIN` or the local workspace build, and skip cleanly if unavailable):
+Run unit and live integration tests (integration tests require a `tremula` binary via `TREMULA_BIN` or the local workspace build, and skip cleanly if unavailable). Those of gates and plugins need `TREMULA_BIN`, and use the components in `tests/fixtures`, which are from `spec/objects` of the server:
 
 ```bash
 PYTHONPATH=src pytest -v
