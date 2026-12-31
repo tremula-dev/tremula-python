@@ -1255,7 +1255,8 @@ class _OperationsMixin:
     ) -> dict[str, Any]:
         """Go back to the version of a plugin that was there before.
 
-        Doing it twice leads back.
+        Doing it twice leads back, so a ``ClusterClient`` doesn't repeat it if it can't know
+        whether it was done. ``plugin_list`` tells after such an error.
         """
         opts: dict[str, Any] = {"pattern": pattern, "name": name, "former": True}
         if force:
@@ -1477,6 +1478,22 @@ class _PipelineBatch:
         self.done.set()
 
 
+class _Failure:
+    """The error of one request of a pipeline."""
+
+    __slots__ = ("error",)
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+
+def _deciding_error(outcomes: list[Any]) -> BaseException | None:
+    """The error of a pipeline as a whole: that of the connection, or else the first one."""
+    errors = [outcome.error for outcome in outcomes if isinstance(outcome, _Failure)]
+    lost = next((error for error in errors if isinstance(error, OSError)), None)
+    return lost or (errors[0] if errors else None)
+
+
 class Client(_AuthMixin, _ConnectionOperationsMixin):
     """Thread-safe multiplexed binary CBOR client for Tremula.
 
@@ -1619,16 +1636,26 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
 
     def pipeline(self, requests: Sequence[Request | Sequence[Any]]) -> list[Any]:
         """Send requests pipelined in coalesced writes and return ordered results."""
-        coerced = [_coerce_request(r) for r in requests]
-        results: list[Any] = []
-        offset = 0
-        total = len(coerced)
-        while offset < total:
-            count = min(MAX_PIPELINE_BATCH, total - offset)
-            chunk = coerced[offset : offset + count]
-            results.extend(self._pipeline_batch(chunk))
-            offset += count
-        return results
+        outcomes = self._pipeline_outcomes([_coerce_request(r) for r in requests])
+        error = _deciding_error(outcomes)
+        if error is not None:
+            raise error
+        return outcomes
+
+    def _pipeline_outcomes(self, requests: list[Request]) -> list[Any]:
+        """Like ``pipeline``, but tells for each request what became of it.
+
+        That is its result or a ``_Failure``. Requests are sent in portions, and none after one
+        with an error. Those that were never sent for this reason are missing at the end.
+        """
+        outcomes: list[Any] = []
+        while len(outcomes) < len(requests) and _deciding_error(outcomes) is None:
+            chunk = requests[len(outcomes) : len(outcomes) + MAX_PIPELINE_BATCH]
+            try:
+                outcomes.extend(self._pipeline_batch(chunk))
+            except NotSentError as exc:
+                outcomes.extend([_Failure(exc)] * len(chunk))
+        return outcomes
 
     def _pipeline_batch(self, chunk: list[Request]) -> list[Any]:
         # Before anything is sent, so that a value that can't be encoded doesn't end the connection.
@@ -1645,14 +1672,23 @@ class Client(_AuthMixin, _ConnectionOperationsMixin):
         batch = batch_holder[0]
         try:
             self._write_payloads(base_id, FrameFlags.NONE, payloads)
+        except OSError:
+            # The connection is closed, so nobody has to wait. Some may have been answered already.
+            pass
         except BaseException as exc:
             self._shut_down(f"Pipeline was interrupted: {exc}")
             raise
 
         batch.done.wait()
-        if batch.error is not None:
-            raise batch.error
-        return [self._unwrap_frame(frame) for frame in batch.frames if frame is not None]
+        return [self._outcome(frame, batch.error) for frame in batch.frames]
+
+    def _outcome(self, frame: Frame | None, error: BaseException | None) -> Any:
+        if frame is None:
+            return _Failure(error or OSError("Connection closed"))
+        try:
+            return self._unwrap_frame(frame)
+        except TremulaError as exc:
+            return _Failure(exc)
 
     # --- Live Push Subscriptions ---
 
