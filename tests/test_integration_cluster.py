@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import os
 import shutil
 import socket
@@ -7,11 +8,13 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 import pytest
 
-from tremula import Client, ClusterClient, Request
+from tremula import Client, ClusterClient, Request, tremula_field
 
 DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula"
 TREMULA_BIN = os.environ.get("TREMULA_BIN", DEFAULT_BIN)
@@ -171,3 +174,43 @@ def test_cluster_topology_routing_writes_pipeline_and_failover(
             ]
         )
         assert after_failover == [True, True, 19]
+
+        # 5. Object mapping on ClusterClient (store Session, surgical incr, get_as)
+        class ClusterRole(Enum):
+            ADMIN = "admin"
+            MEMBER = "member"
+
+        @dataclass
+        class ClusterSession:
+            user_id: str = tremula_field(name="userId")
+            role: ClusterRole = ClusterRole.MEMBER
+            views: int = 0
+            tags: set[str] = field(default_factory=set)
+            created_at: datetime.datetime = field(
+                default_factory=lambda: datetime.datetime(
+                    2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc
+                )
+            )
+            secret: bytes = b""
+
+        ts = datetime.datetime(2026, 7, 1, 9, 0, 0, tzinfo=datetime.timezone.utc)
+        sess = ClusterSession(
+            user_id="ada",
+            role=ClusterRole.ADMIN,
+            views=2,
+            tags={"cluster", "typed"},
+            created_at=ts,
+            secret=b"\x01\x02\x03",
+        )
+        assert cluster.set_model("sessions.m1", sess, consistency="durable") is True
+        assert cluster.incr("sessions.m1.views", 3, consistency="durable") == 5
+
+        hydrated = cluster.get_as("sessions.m1", ClusterSession)
+        assert hydrated is not None
+        assert hydrated.user_id == "ada"
+        assert hydrated.role is ClusterRole.ADMIN
+        assert hydrated.views == 5
+        assert hydrated.tags == {"cluster", "typed"}
+        assert hydrated.created_at == ts
+        assert hydrated.secret == b"\x01\x02\x03"
+        assert cluster.get_as("sessions.does_not_exist", ClusterSession) is None

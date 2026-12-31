@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import datetime
 import os
 import socket
 import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,6 +21,7 @@ from tremula import (
     NotSentError,
     Request,
     WrongTypeError,
+    tremula_field,
 )
 
 DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula"
@@ -468,3 +473,99 @@ def test_acl_authentication() -> None:
             assert c2.get("foo") == "bar"
     finally:
         _stop_proc(proc)
+
+
+class _SessionRole(Enum):
+    ADMIN = "admin"
+    USER = "user"
+
+
+@dataclass
+class _SessionDevice:
+    name: str
+    trusted: bool = True
+
+
+@dataclass
+class _Session:
+    user_id: str = tremula_field(name="userId")
+    role: _SessionRole = _SessionRole.USER
+    views: int = 0
+    tags: set[str] = field(default_factory=set)
+    devices: list[_SessionDevice] = field(default_factory=list)
+    created_at: datetime.datetime = field(
+        default_factory=lambda: datetime.datetime(
+            2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc
+        )
+    )
+    token_hash: bytes = b""
+    note: str | None = tremula_field(default=None, omit_none=True)
+
+
+@dataclass
+class _SessionPatch:
+    role: _SessionRole | None = tremula_field(default=None, omit_none=True)
+    note: str | None = tremula_field(default=None, omit_none=True)
+
+
+class _DuckPydanticSession:
+    def __init__(self, *, user_id: str, views: int) -> None:
+        self.user_id = user_id
+        self.views = views
+
+    def model_dump(self, *, by_alias: bool = False) -> dict[str, Any]:
+        key = "userId" if by_alias else "user_id"
+        return {key: self.user_id, "views": self.views}
+
+    @classmethod
+    def model_validate(cls, data: Any) -> _DuckPydanticSession:
+        return cls(user_id=str(data["userId"]), views=int(data["views"]))
+
+
+def test_object_mapping_standalone(client: Client) -> None:
+    assert client.get_as("sessions.missing", _Session) is None
+
+    created = datetime.datetime(2026, 5, 10, 14, 20, 0, tzinfo=datetime.timezone.utc)
+    session = _Session(
+        user_id="ada",
+        role=_SessionRole.ADMIN,
+        views=1,
+        tags={"web", "eu"},
+        devices=[_SessionDevice("laptop"), _SessionDevice("phone", trusted=False)],
+        created_at=created,
+        token_hash=b"\xde\xad\xbe\xef",
+    )
+
+    assert client.set_model("sessions.s1", session, ttl_s=60) is True
+    # Verify wire rename on server
+    assert client.get("sessions.s1.userId") == "ada"
+
+    # Surgical in-place mutations on the stored object
+    assert client.incr("sessions.s1.views", 4) == 5
+    assert client.merge("sessions.s1", _SessionPatch(note="vip")) is True
+
+    loaded = client.get_as("sessions.s1", _Session)
+    assert loaded is not None
+    assert loaded.user_id == "ada"
+    assert loaded.role is _SessionRole.ADMIN
+    assert loaded.views == 5
+    assert loaded.tags == {"web", "eu"}
+    assert loaded.devices == [
+        _SessionDevice("laptop", True),
+        _SessionDevice("phone", False),
+    ]
+    assert loaded.created_at == created
+    assert loaded.token_hash == b"\xde\xad\xbe\xef"
+    assert loaded.note == "vip"
+
+    # Passing dataclass & duck-typed Pydantic model directly to `set()`
+    assert client.set("sessions.s2", _Session(user_id="grace", views=10)) is True
+    loaded2 = client.get_as("sessions.s2", _Session)
+    assert loaded2 is not None and loaded2.user_id == "grace" and loaded2.views == 10
+
+    assert client.set("sessions.p1", _DuckPydanticSession(user_id="linus", views=3)) is True
+    assert client.incr("sessions.p1.views") == 4
+    p_loaded = client.get_as("sessions.p1", _DuckPydanticSession)
+    assert p_loaded is not None
+    assert p_loaded.user_id == "linus"
+    assert p_loaded.views == 4

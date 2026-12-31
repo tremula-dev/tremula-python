@@ -1,6 +1,6 @@
 """Official Python client for Tremula."""
 
-from . import cbor
+from . import cbor, mapper
 from .cbor import TremulaSet
 from .client import DEFAULT_PORT, Client
 from .cluster_client import WRITE_OPS, ClusterClient, NodeInfo, WriteId, WriteIds
@@ -23,6 +23,7 @@ from .frame import (
     FrameType,
     Request,
 )
+from .mapper import from_value, to_value, tremula_field
 from .router import RouteResult, ShardRouter
 from .subscription import Subscription
 
@@ -57,4 +58,8 @@ __all__ = [
     "WriteIds",
     "WrongTypeError",
     "cbor",
+    "from_value",
+    "mapper",
+    "to_value",
+    "tremula_field",
 ]

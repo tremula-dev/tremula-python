@@ -8,6 +8,7 @@ Official Python client for [Tremula](https://github.com/Qard/tremula) — zero r
 - **Multiplexed Thread-Safe `Client`**: Background reader thread demultiplexes out-of-order `Response`, `Error`, and `Push` frames by request ID, supporting concurrent requests, coalesced `pipeline()`, fire-and-forget `send_no_reply()`, prepared path handles (`prepare_path()`), and live subscriptions (`watch()`, `stream_follow()`, `live_query()`).
 - **Topology-Aware `ClusterClient`**: Automatic `cluster.topology` discovery & refresh, FNV-1a 64-bit slot routing with configurable shard depths, 1500 ms read-your-writes stickiness, per-slot idempotent `write_id` retries across `TRYAGAIN` and node failures, and parallel multi-slot `pipeline()`.
 - **Full Command Surface**: Tree operations, path queries/filters, atomic guarded batches, leases, lists, sets (CBOR Tag 258), sorted sets, streams & consumer groups, bloom filters, HyperLogLogs, time series, bitmaps, secondary indexes, and sharding/cluster admin.
+- **Idiomatic Python Object Mapping**: Zero-dependency bidirectional mapping for `@dataclass`, `typing` annotations, `Enum`, `TypedDict`, `datetime`, `bytes`, `set`, field renaming (`tremula_field(name=...)`), and transparent Pydantic v2 compatibility (`model_dump` / `model_validate`) across both `Client` and `ClusterClient`.
 
 ## Installation
 
@@ -53,6 +54,47 @@ with Client("127.0.0.1", 7420) as client:
     handle = client.prepare_path("users.42.name")
     print(client.get(handle))  # "Ada"
 ```
+
+### Object Mapping (`dataclasses`, `Enum`, & Pydantic v2)
+
+Both `Client` and `ClusterClient` support storing and hydrating typed Python objects directly — with zero runtime third-party dependencies:
+
+```python
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from tremula import Client, tremula_field
+
+class Role(Enum):
+    ADMIN = "admin"
+    USER = "user"
+
+@dataclass
+class Session:
+    user_id: str = tremula_field(name="userId")
+    role: Role = Role.USER
+    views: int = 0
+    tags: set[str] = field(default_factory=set)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+with Client("127.0.0.1", 7420) as client:
+    # Store a dataclass (or Pydantic v2 BaseModel) via set_model(), set(), or merge()
+    client.set_model(
+        "sessions.s1",
+        Session(user_id="ada", role=Role.ADMIN, views=1, tags={"web"}),
+        ttl_s=3600,
+    )
+
+    # Surgically mutate individual fields in-place on the server
+    client.incr("sessions.s1.views")
+
+    # Hydrate back into a typed instance (returns None if missing)
+    session = client.get_as("sessions.s1", Session)
+    assert session is not None
+    print(session.user_id, session.role, session.views)  # ada Role.ADMIN 2
+```
+
+Use `to_value(obj)` and `from_value(raw, target_type)` directly for pipelines, batches, or custom types (`TypedDict`, `list[Model]`, `Optional[T]`, `Enum`, or Pydantic v2 models implementing `model_dump` / `model_validate`).
 
 ### Live Subscriptions
 

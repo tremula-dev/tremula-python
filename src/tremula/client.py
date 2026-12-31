@@ -5,7 +5,7 @@ import socket
 import ssl
 import threading
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from . import cbor
 from .errors import ClientError, NotSentError, ProtocolError, TremulaError
@@ -19,11 +19,14 @@ from .frame import (
     decode_error,
     parse_header,
 )
+from .mapper import from_value, to_value
 from .subscription import Subscription
 
 DEFAULT_PORT = 7420
 MAX_PIPELINE_BATCH = 16_384
 _WRITE_CHUNK_BYTES = 16_384
+
+_T = TypeVar("_T")
 
 
 def _build_opts(
@@ -175,6 +178,43 @@ class _OperationsMixin:
             params=params,
         )
 
+    @overload
+    def get_as(
+        self,
+        path: str | bytes,
+        model_type: type[_T],
+        *,
+        consistency: str | None = None,
+        params: Sequence[Any] | None = None,
+    ) -> _T | None: ...
+
+    @overload
+    def get_as(
+        self,
+        path: str | bytes,
+        model_type: Any,
+        *,
+        consistency: str | None = None,
+        params: Sequence[Any] | None = None,
+    ) -> Any: ...
+
+    def get_as(
+        self,
+        path: str | bytes,
+        model_type: Any,
+        *,
+        consistency: str | None = None,
+        params: Sequence[Any] | None = None,
+    ) -> Any:
+        """Fetch a value at ``path`` and hydrate it into ``model_type``.
+
+        Returns ``None`` if the path does not exist (or stores null).
+        """
+        raw = self.get(path, params=params, consistency=consistency)
+        if raw is None:
+            return None
+        return from_value(raw, model_type)
+
     def get_meta(
         self,
         path: str | bytes,
@@ -216,7 +256,41 @@ class _OperationsMixin:
             if_version=if_version,
             consistency=consistency,
         )
-        return self.call("set", path=path, value=value, opts=opts, params=params)
+        return self.call(
+            "set", path=path, value=to_value(value), opts=opts, params=params
+        )
+
+    def set_model(
+        self,
+        path: str | bytes,
+        obj: Any,
+        *,
+        ttl_ms: int | None = None,
+        ttl_s: int | None = None,
+        idle_ttl_ms: int | None = None,
+        expires_at: datetime.datetime | None = None,
+        nx: bool = False,
+        xx: bool = False,
+        keep_ttl: bool = False,
+        if_version: int | None = None,
+        params: Sequence[Any] | None = None,
+        consistency: str | None = None,
+    ) -> bool:
+        """Convert a dataclass, Pydantic v2 model, or mapped value and store at ``path``."""
+        return self.set(
+            path,
+            obj,
+            ttl_ms=ttl_ms,
+            ttl_s=ttl_s,
+            idle_ttl_ms=idle_ttl_ms,
+            expires_at=expires_at,
+            nx=nx,
+            xx=xx,
+            keep_ttl=keep_ttl,
+            if_version=if_version,
+            params=params,
+            consistency=consistency,
+        )
 
     def merge(
         self,
@@ -235,7 +309,9 @@ class _OperationsMixin:
             expires_at=expires_at,
             consistency=consistency,
         )
-        return self.call("merge", path=path, value=value, opts=opts, params=params)
+        return self.call(
+            "merge", path=path, value=to_value(value), opts=opts, params=params
+        )
 
     def delete(
         self,
