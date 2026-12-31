@@ -25,7 +25,7 @@ from tremula import (
     tremula_field,
 )
 
-DEFAULT_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula"
+DEFAULT_BIN = str(Path(__file__).resolve().parents[2] / "tremula" / "bin" / "tremula")
 TREMULA_BIN = os.environ.get("TREMULA_BIN", DEFAULT_BIN)
 
 pytestmark = pytest.mark.skipif(
