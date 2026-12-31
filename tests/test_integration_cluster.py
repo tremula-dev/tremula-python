@@ -51,26 +51,28 @@ def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5.0)
 
 
+def _is_ready(port: int, size: int) -> bool:
+    try:
+        with Client("127.0.0.1", port, connect_timeout=0.5) as c:
+            topo = c.cluster_topology()
+            nodes = topo.get("nodes", {})
+            slots = topo.get("slots", [])
+            active = [n for n in nodes.values() if not n.get("suspended", False)]
+            return (
+                len(active) == size
+                and len(slots) == 256
+                and all(s.get("primary") is not None for s in slots)
+            )
+    except Exception:
+        return False
+
+
 def _wait_cluster_ready(ports: list[int], timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        for port in ports:
-            try:
-                with Client("127.0.0.1", port, connect_timeout=0.5) as c:
-                    topo = c.cluster_topology()
-                    nodes = topo.get("nodes", {})
-                    slots = topo.get("slots", [])
-                    active = [
-                        n for n in nodes.values() if not n.get("suspended", False)
-                    ]
-                    if (
-                        len(active) == len(ports)
-                        and len(slots) == 256
-                        and all(s.get("primary") is not None for s in slots)
-                    ):
-                        return
-            except Exception:
-                pass
+        # Each of them, because some hear of a change a little later.
+        if all(_is_ready(port, len(ports)) for port in ports):
+            return
         time.sleep(0.1)
     raise RuntimeError("3-node Tremula cluster did not converge in time")
 
